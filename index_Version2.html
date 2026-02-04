@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Interactive Classroom Quick Client</title>
+  <style>
+    body { font-family: Arial, "Segoe UI", Roboto, sans-serif; margin: 16px; background:#f7f9fc; }
+    .panel { background:#fff; border:1px solid #e6eef6; padding:12px; border-radius:6px; margin-bottom:12px; }
+    .row { display:flex; gap:8px; align-items:center; margin-bottom:8px; }
+    input[type="text"], input[type="password"], textarea, select { padding:8px; border:1px solid #dfe8f2; border-radius:4px; width:100%; }
+    button { padding:8px 12px; border-radius:4px; border:none; background:#1976d2; color:#fff; cursor:pointer; }
+    button.secondary { background:#6b7280; }
+    .list { max-height:320px; overflow:auto; border:1px solid #eef4fb; padding:6px; border-radius:4px; background:#fff; }
+    .item { padding:8px; border-bottom:1px solid #f1f6fb; display:flex; justify-content:space-between; gap:8px; }
+    .item:last-child { border-bottom: none; }
+    .small { font-size:12px; color:#666; }
+    canvas { border:1px solid #ddd; background:#fff; display:block; margin-top:8px; }
+  </style>
+</head>
+<body>
+  <h2>Interactive Classroom — 快速测试客户端</h2>
+
+  <div class="panel">
+    <div class="row">
+      <label style="width:120px">Backend URL</label>
+      <input id="backendUrl" type="text" value="http://localhost:4000" />
+    </div>
+    <div class="row">
+      <label style="width:120px">Access Token</label>
+      <input id="tokenInput" type="text" placeholder="填写 accessToken（可选，若后端要求）" />
+    </div>
+    <div class="row">
+      <label style="width:120px">Class ID</label>
+      <input id="classId" type="text" value="1" />
+      <label style="width:80px">Role</label>
+      <select id="role">
+        <option value="student">student</option>
+        <option value="teacher">teacher</option>
+      </select>
+      <button id="connectBtn">Connect</button>
+      <button id="disconnectBtn" class="secondary" disabled>Disconnect</button>
+    </div>
+    <div id="status" class="small">未连接</div>
+  </div>
+
+  <div class="panel" style="display:flex;gap:12px;">
+    <div style="flex:1;">
+      <h4>提交问题（学生）</h4>
+      <textarea id="questionText" rows="3" placeholder="在此输入问题（匿名/实名由后端决定）"></textarea>
+      <div style="margin-top:8px;">
+        <button id="submitQuestionBtn">提交问题</button>
+      </div>
+      <h4 style="margin-top:12px">问题队列</h4>
+      <div id="queue" class="list"></div>
+    </div>
+
+    <div style="width:420px;">
+      <h4>展示区 / 标注（教师）</h4>
+      <div id="presentArea" class="panel" style="height:200px; overflow:auto;">
+        <div id="presentInfo" class="small">暂无被采纳的问题</div>
+        <canvas id="canvas" width="380" height="180"></canvas>
+        <div style="margin-top:8px;">
+          <button id="addAnnotationBtn" class="secondary">添加随机标注（教师）</button>
+          <button id="clearAnnotationsBtn" class="secondary">清除本地标注</button>
+        </div>
+      </div>
+
+      <h4 style="margin-top:12px">事件日志</h4>
+      <div id="log" class="list" style="height:160px;"></div>
+    </div>
+  </div>
+
+  <!-- CDN libs -->
+  <script src="https://cdn.socket.io/4.7.1/socket.io.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/axios/dist/axios.min.js"></script>
+
+  <script>
+    let socket = null;
+    let currentClass = null;
+    let queue = [];
+    let present = null;
+    let annotations = [];
+    const queueEl = document.getElementById('queue');
+    const logEl = document.getElementById('log');
+    const statusEl = document.getElementById('status');
+    const presentInfo = document.getElementById('presentInfo');
+    const canvas = document.getElementById('canvas');
+    const ctx = canvas.getContext('2d');
+
+    function log(msg) {
+      const d = new Date().toLocaleTimeString();
+      logEl.innerHTML = `<div class="small">[${d}] ${msg}</div>` + logEl.innerHTML;
+    }
+
+    function renderQueue() {
+      queueEl.innerHTML = '';
+      queue.forEach(q => {
+        const div = document.createElement('div');
+        div.className = 'item';
+        const left = document.createElement('div');
+        left.innerHTML = `<div><b>${q.is_anonymous ? '匿名' : '用户 ' + (q.user_id || '未知')}</b></div><div class="small">${escapeHtml(q.content)}</div><div class="small">▲${q.upvotes} • ${q.status}</div>`;
+        const right = document.createElement('div');
+        const up = document.createElement('button'); up.textContent = '▲ Upvote'; up.onclick = () => upvote(q.id);
+        right.appendChild(up);
+        if (document.getElementById('role').value === 'teacher' && q.status === 'open') {
+          const adoptBtn = document.createElement('button'); adoptBtn.style.marginLeft='6px'; adoptBtn.textContent = '采纳';
+          adoptBtn.onclick = () => adopt(q.id);
+          right.appendChild(adoptBtn);
+        }
+        div.appendChild(left);
+        div.appendChild(right);
+        queueEl.appendChild(div);
+      });
+    }
+
+    function renderPresent() {
+      if (!present) {
+        presentInfo.textContent = '暂无被采纳的问题';
+      } else {
+        presentInfo.innerHTML = `<b>问题:</b> ${escapeHtml(present.content)} <div class="small">KP:${present.kp_id || '—'} • presenter_note:${escapeHtml(present.presenter_note || '')}</div>`;
+      }
+      redrawAnnotations();
+    }
+
+    function redrawAnnotations() {
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      annotations.forEach(a => {
+        ctx.strokeStyle = a.color || '#ff0';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(a.x, a.y, a.w, a.h);
+      });
+    }
+
+    function escapeHtml(s) { if (!s) return ''; return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+    async function connect() {
+      const backend = document.getElementById('backendUrl').value;
+      const token = document.getElementById('tokenInput').value || null;
+      const role = document.getElementById('role').value;
+      currentClass = document.getElementById('classId').value || '1';
+
+      if (!backend) { alert('请填写后端 URL'); return; }
+
+      // init socket
+      try {
+        socket && socket.disconnect();
+      } catch(e){}
+      const opts = token ? { auth: { token }} : {};
+      socket = io(backend, opts);
+
+      socket.on('connect', () => {
+        statusEl.textContent = '已连接: ' + socket.id;
+        document.getElementById('connectBtn').disabled = true;
+        document.getElementById('disconnectBtn').disabled = false;
+        log('socket connected ' + socket.id);
+        socket.emit('join_class', { class_id: Number(currentClass) });
+      });
+
+      socket.on('disconnect', (reason) => {
+        statusEl.textContent = '已断开: ' + reason;
+        document.getElementById('connectBtn').disabled = false;
+        document.getElementById('disconnectBtn').disabled = true;
+        log('socket disconnected: ' + reason);
+      });
+
+      socket.on('connect_error', (err) => {
+        statusEl.textContent = '连接错误';
+        log('connect_error: ' + (err && err.message));
+      });
+
+      socket.on('question_queue_snapshot', items => {
+        queue = items;
+        renderQueue();
+        log('收到 queue snapshot ('+items.length+')');
+      });
+
+      socket.on('question_queue_update', ({ action, item }) => {
+        // simple reconcile
+        if (action === 'add') queue = [item, ...queue];
+        else if (action === 'update') queue = queue.map(q => q.id === item.id ? item : q);
+        renderQueue();
+        log('queue update: ' + action + ' id=' + (item && item.id));
+      });
+
+      socket.on('present_question', payload => {
+        present = payload;
+        annotations = []; // reset local
+        renderPresent();
+        log('present_question: ' + (payload && payload.question_id));
+      });
+
+      socket.on('annotations_snapshot', items => {
+        annotations = items.map(a => a.annotation || a);
+        renderPresent();
+        log('loaded annotations snapshot count=' + items.length);
+      });
+
+      socket.on('annotate', ({ annotation, created_by }) => {
+        annotations.push(annotation);
+        redrawAnnotations();
+        log('annotate received by ' + (created_by || 'unknown'));
+      });
+
+      socket.on('error', (e) => {
+        log('socket error: ' + JSON.stringify(e));
+      });
+    }
+
+    function disconnect() {
+      if (socket) {
+        socket.disconnect();
+        socket = null;
+        statusEl.textContent = '已手动断开';
+        document.getElementById('connectBtn').disabled = false;
+        document.getElementById('disconnectBtn').disabled = true;
+      }
+    }
+
+    function submitQuestion() {
+      const text = document.getElementById('questionText').value.trim();
+      if (!text) return alert('请输入问题内容');
+      if (!socket) return alert('请先连接');
+      socket.emit('submit_question', { class_id: Number(currentClass), content: text, is_anonymous: true });
+      document.getElementById('questionText').value = '';
+      log('提交问题（emit submit_question）');
+    }
+
+    function upvote(id) {
+      if (!socket) return alert('请先连接');
+      socket.emit('upvote_question', { question_id: id, delta: 1 });
+      log('emit upvote_question id=' + id);
+    }
+
+    function adopt(id) {
+      if (!socket) return alert('请先连接');
+      socket.emit('adopt_question', { question_id: id, presenter_note: '教师现场讲解', presenter_slide: 1 });
+      log('emit adopt_question id=' + id);
+    }
+
+    function addRandomAnnotation() {
+      if (!socket || !present) return alert('请先连接并采纳问题');
+      const a = { shape:'rect', x: Math.floor(Math.random()*260), y: Math.floor(Math.random()*120), w: 80, h: 40, color: '#ff0' };
+      socket.emit('annotate', { class_id: Number(currentClass), question_id: present.question_id, annotation: a });
+      // optimistic
+      annotations.push(a);
+      redrawAnnotations();
+      log('emit annotate (random)');
+    }
+
+    function clearAnnotations() {
+      annotations = [];
+      redrawAnnotations();
+      log('清除本地标注（仅前端显示；数据库未删除）');
+    }
+
+    // attach handlers
+    document.getElementById('connectBtn').onclick = connect;
+    document.getElementById('disconnectBtn').onclick = disconnect;
+    document.getElementById('submitQuestionBtn').onclick = submitQuestion;
+    document.getElementById('addAnnotationBtn').onclick = addRandomAnnotation;
+    document.getElementById('clearAnnotationsBtn').onclick = clearAnnotations;
+
+    // helpful: keyboard shortcuts
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
+        submitQuestion();
+      }
+    });
+  </script>
+</body>
+</html>
